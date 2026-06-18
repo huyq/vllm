@@ -890,12 +890,12 @@ def w8a8_triton_block_scaled_mm(
         # Block-wise quant: BLOCK_SIZE_N must be divisible by block_size[0]
         # BLOCK_SIZE_K must be divisible by block_size[1]
         config = {
-            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_M": 16,
             "BLOCK_SIZE_N": block_size[0],
             "BLOCK_SIZE_K": block_size[1],
             "GROUP_SIZE_M": 32,
             "num_warps": 4,
-            "num_stages": 2,
+            "num_stages": 3,
         }
 
     def grid(META):

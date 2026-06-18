@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -8,12 +8,15 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import (
+    AttentionState,
     AttentionStatePair,
     BatchExecutionDescriptor,
+    CudaGraphManager,
     get_uniform_token_count,
 )
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
@@ -80,9 +83,11 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.num_speculative_steps + 1,
         )
 
-        # PIECEWISE cudagraphs are not supported for draft decodes.
-        if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL:
-            cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+        # Choose the decode cudagraph mode.  PIECEWISE uses the compiled
+        # model's piecewise graphs and lets us feed precomputed attention
+        # metadata per step.  Otherwise we fall back to eager decode.
+        if self.use_piecewise_decode_graph:
+            cudagraph_mode = CUDAGraphMode.PIECEWISE
         else:
             cudagraph_mode = CUDAGraphMode.NONE
 
@@ -98,7 +103,15 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         self,
         attn_states: dict[BatchExecutionDescriptor, AttentionStatePair],
     ) -> None:
-        logger.info("Capturing model for speculator...")
+        logger.info(
+            "[SPEC-CAPTURE] num_speculative_steps=%d, decode_manager=%s, "
+            "needs_capture=%s",
+            self.num_speculative_steps,
+            self.decode_cudagraph_manager,
+            self.decode_cudagraph_manager.needs_capture()
+            if self.decode_cudagraph_manager
+            else None,
+        )
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
@@ -120,19 +133,28 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         if self.num_speculative_steps == 1:
             return
 
-        # Capture the decode draft generation routine (model forward +
-        # sample + update_draft_inputs) for a single
-        # step.
         assert self.decode_cudagraph_manager is not None
-        self.decode_cudagraph_manager.capture(
-            self._generate_draft,
-            self.model_state,
-            self.input_buffers,
-            self.block_tables,
-            self.attn_groups,
-            self.kv_cache_config,
-            progress_bar_desc="Capturing decode CUDA graphs",
-        )
+
+        # Capture the decode draft generation routine.  We support two modes:
+        # 1) Per-step PIECEWISE cudagraphs with precomputed attention metadata.
+        # 2) Eager fallback (no decode graph capture).
+        if (
+            self.use_piecewise_decode_graph
+            and self.decode_cudagraph_manager.cudagraph_mode
+            == CUDAGraphMode.PIECEWISE
+        ):
+            if self.decode_cudagraph_manager.use_breakable_cg:
+                self.decode_cudagraph_manager.init_breakable_cg_runner(self.model)
+            if self.decode_cudagraph_manager.needs_capture():
+                self.decode_cudagraph_manager.capture(
+                    self._create_piecewise_decode_forward_fn,
+                    progress_bar_desc="Capturing piecewise decode CUDA graphs",
+                )
+        else:
+            logger.info(
+                "[SPEC-CAPTURE] decode CUDA graph disabled; "
+                "using eager fallback for draft decode steps"
+            )
 
     @torch.inference_mode()
     def propose(
@@ -316,6 +338,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        cg_manager: CudaGraphManager | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
         with set_forward_context(
@@ -348,12 +371,12 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                 inputs_embeds=inputs_embeds,
             )
             if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
-                # Draft prefill with PIECEWISE cudagraph (compiled PW or breakable),
-                # chosen inside run_pw_graph.
-                assert self.prefill_cudagraph_manager is not None
-                ret_hidden_states = self.prefill_cudagraph_manager.run_pw_graph(
-                    self.model, model_inputs
-                )
+                # Draft forward with PIECEWISE cudagraph (compiled PW or breakable),
+                # chosen inside run_pw_graph.  Use the provided manager (prefill
+                # or decode) so the correct breakable runner is used.
+                pw_manager = cg_manager or self.prefill_cudagraph_manager
+                assert pw_manager is not None
+                ret_hidden_states = pw_manager.run_pw_graph(self.model, model_inputs)
             else:
                 # Eager (NONE): call the raw model directly.
                 ret_hidden_states = self.model(**model_inputs)
@@ -385,6 +408,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             mm_inputs=mm_inputs,
+            cg_manager=self.prefill_cudagraph_manager,
         )
         sample_hidden_states = last_hidden_states[last_token_indices]
 
@@ -407,6 +431,28 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         batch_desc: BatchExecutionDescriptor,
         num_tokens_across_dp: torch.Tensor | None,
     ) -> None:
+        # Per-step PIECEWISE cudagraphs with precomputed attention metadata.
+        if (
+            self.use_piecewise_decode_graph
+            and batch_desc.cg_mode == CUDAGraphMode.PIECEWISE
+            and not skip_attn
+        ):
+            logger.debug("[SPEC-REPLAY] piecewise decode path desc=%s", batch_desc)
+            attn_states = self._prepare_decode_attn_states(num_reqs, batch_desc)
+            for step in range(1, self.num_speculative_steps):
+                self.current_draft_step.fill_(step)
+                attn_metadata, slot_mappings = attn_states[step - 1]
+                self._generate_draft(
+                    num_reqs,
+                    batch_desc.num_tokens,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+                )
+            return
+
+        # Fallback: eager decode.  Rebuild metadata each step.
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
         idx_mapping = self.idx_mapping[:num_reqs]
@@ -430,24 +476,150 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     num_reqs=num_reqs,
                     num_reqs_padded=batch_desc.num_reqs or num_reqs,
                     num_tokens_padded=batch_desc.num_tokens,
+                    fast_build=True,
                 )
 
             # Update the current draft step.
             self.current_draft_step.fill_(step)
 
             # Generate draft tokens for the current step.
-            if batch_desc.cg_mode == CUDAGraphMode.FULL:
-                assert self.decode_cudagraph_manager is not None
-                self.decode_cudagraph_manager.run_fullgraph(batch_desc)
-            else:
+            self._generate_draft(
+                num_reqs,
+                batch_desc.num_tokens,
+                attn_metadata,
+                slot_mappings_by_layer,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=batch_desc.cg_mode,
+            )
+
+    def _prepare_decode_attn_states(
+        self,
+        num_reqs: int,
+        batch_desc: BatchExecutionDescriptor,
+        base_positions: torch.Tensor | None = None,
+        base_seq_lens: torch.Tensor | None = None,
+        max_seq_len: int | None = None,
+    ) -> list[AttentionState]:
+        """Precompute attention metadata and slot mappings for every draft step.
+
+        When called at runtime, ``base_positions``/``base_seq_lens`` are taken
+        from ``input_buffers`` (the state after ``prepare_decode_inputs``).  When
+        called during CUDA graph capture, dummy bases are supplied and
+        ``max_seq_len`` is set to ``max_model_len`` so the persistent buffers are
+        sized for any runtime length.
+        """
+        if base_positions is None:
+            base_positions = self.input_buffers.positions[:num_reqs].cpu()
+        if base_seq_lens is None:
+            base_seq_lens = self.input_buffers.seq_lens[:num_reqs].cpu()
+        if max_seq_len is None:
+            max_seq_len = self.draft_max_seq_len
+
+        num_tokens_padded = batch_desc.num_tokens
+        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+        idx_mapping = self.idx_mapping[:num_reqs]
+
+        attn_states: list[AttentionState] = []
+        for step in range(1, self.num_speculative_steps):
+            step_idx = step - 1
+            delta = step_idx if self.advance_draft_positions else 0
+            positions = torch.clamp(
+                base_positions + delta,
+                max=self.max_model_len - 1,
+            ).to(self.device)
+            seq_lens = torch.clamp(
+                base_seq_lens + delta,
+                max=self.max_model_len,
+            ).to(self.device)
+
+            # Compute slot mappings for this step and store them in a persistent
+            # per-step buffer.
+            self.block_tables.compute_slot_mappings(
+                idx_mapping,
+                query_start_loc,
+                positions,
+                num_tokens_padded,
+            )
+            self.slot_mappings_per_step[step_idx][
+                :, :num_tokens_padded
+            ].copy_(self.block_tables.slot_mappings[:, :num_tokens_padded])
+
+            slot_mappings = build_slot_mappings_by_layer(
+                self.slot_mappings_per_step[step_idx][:, :num_tokens_padded],
+                self.kv_cache_config,
+            )
+
+            attn_metadata = self._build_draft_attn_metadata(
+                num_reqs=num_reqs,
+                num_reqs_padded=num_reqs_padded,
+                num_tokens_padded=num_tokens_padded,
+                attn_groups=self.attn_groups_per_step[step_idx],
+                seq_lens=seq_lens,
+                max_seq_len=max_seq_len,
+                slot_mappings=self.slot_mappings_per_step[step_idx][
+                    :, :num_tokens_padded
+                ],
+                fast_build=True,
+            )
+            attn_states.append(AttentionState(attn_metadata, slot_mappings))
+
+        return attn_states
+
+    def _create_piecewise_decode_forward_fn(
+        self,
+        desc: BatchExecutionDescriptor,
+        warmup: bool,
+    ) -> tuple[Callable[[CUDAGraphMode], None], list[AttentionState]]:
+        """Factory used by DecodeSpeculatorCudaGraphManager.capture for PIECEWISE.
+
+        The captured PIECEWISE graphs are per-step; we warm up all steps inside
+        the factory so the compiled piecewise graphs are ready at runtime.
+        """
+        num_tokens = desc.num_tokens
+        num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
+        num_tokens_across_dp = (
+            torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")
+            if self.dp_size > 1
+            else None
+        )
+
+        # Dummy starting state for capture.  Only buffer addresses matter; the
+        # actual values are filled in at runtime by _prepare_decode_attn_states.
+        base_positions = torch.zeros(num_reqs, dtype=torch.int64, device="cpu")
+        base_seq_lens = torch.ones(num_reqs, dtype=torch.int32, device="cpu")
+
+        # Set decode-shaped query_start_loc so metadata builders see a valid
+        # decode layout during capture.
+        self.input_buffers.query_start_loc[: num_reqs + 1] = torch.arange(
+            num_reqs + 1, dtype=torch.int32, device=self.device
+        )
+        self.input_buffers.positions[:num_reqs] = base_positions.to(self.device)
+
+        attn_states = self._prepare_decode_attn_states(
+            num_reqs,
+            desc,
+            base_positions=base_positions,
+            base_seq_lens=base_seq_lens,
+            max_seq_len=self.max_model_len,
+        )
+
+        def forward_fn(cg_mode: CUDAGraphMode) -> None:
+            # Warm up one piecewise graph per draft decode step.  The runtime
+            # loop replays the same calls with the actual per-step metadata.
+            for step in range(1, self.num_speculative_steps):
+                attn_metadata, slot_mappings = attn_states[step - 1]
+                self.current_draft_step.fill_(step)
                 self._generate_draft(
                     num_reqs,
-                    batch_desc.num_tokens,
+                    num_tokens,
                     attn_metadata,
-                    slot_mappings_by_layer,
-                    num_tokens_across_dp=num_tokens_across_dp,
-                    cudagraph_runtime_mode=batch_desc.cg_mode,
+                    slot_mappings,
+                    num_tokens_across_dp,
+                    cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
                 )
+
+        return forward_fn, attn_states
 
     def _generate_draft(
         self,
@@ -467,6 +639,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
+            cg_manager=self.decode_cudagraph_manager,
         )
         last_hidden_states = last_hidden_states[:num_reqs]
 

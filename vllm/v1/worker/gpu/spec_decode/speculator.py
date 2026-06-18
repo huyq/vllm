@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -21,6 +23,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
+from vllm.v1.worker.utils import AttentionGroup
 
 
 class BaseSpeculator(ABC):
@@ -99,6 +102,15 @@ class DraftModelSpeculator(BaseSpeculator):
         self.dp_size = vllm_config.parallel_config.data_parallel_size
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
 
+        # Whether to use per-step PIECEWISE cudagraphs for draft decode steps.
+        # This uses the compiled model's piecewise graphs and precomputes
+        # attention metadata per step to reduce CPU overhead.  It is opt-in
+        # because it requires extra per-step attention backends and does not
+        # show a clear gain on the tested config.
+        self.use_piecewise_decode_graph = (
+            os.environ.get("VLLM_SPEC_DECODE_PIECEWISE_DECODE_GRAPH", "0") == "1"
+        )
+
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
@@ -172,22 +184,61 @@ class DraftModelSpeculator(BaseSpeculator):
             active_layer_names=self.draft_attn_layer_names,
         )
         self.block_tables = block_tables
+        # Each draft decode step mutates seq_lens/positions, so attention metadata
+        # (and therefore FlashInfer/GDN wrapper state) is different per step.
+        # When per-step PIECEWISE graphs are enabled, create an independent set
+        # of metadata builders per step so that each step can reference stable,
+        # per-step buffer addresses.
+        if self.use_piecewise_decode_graph:
+            self.attn_groups_per_step = [
+                init_attn_backend(
+                    kv_cache_config,
+                    self.vllm_config,
+                    self.device,
+                    active_layer_names=self.draft_attn_layer_names,
+                )[0]
+                for _ in range(self.num_speculative_steps - 1)
+            ]
+            # Persistent buffers to hold per-step slot mappings.  The graph will
+            # reference the same tensor objects at capture and replay time; only
+            # the contents are rewritten per propose().
+            self.slot_mappings_per_step = [
+                torch.empty_like(block_tables.slot_mappings)
+                for _ in range(self.num_speculative_steps - 1)
+            ]
+        else:
+            self.attn_groups_per_step = []
+            self.slot_mappings_per_step = []
 
     def _build_draft_attn_metadata(
         self,
         num_reqs: int,
         num_reqs_padded: int,
         num_tokens_padded: int,
+        attn_groups: list[list[AttentionGroup]] | None = None,
+        block_tables: Sequence[torch.Tensor] | None = None,
+        seq_lens: torch.Tensor | None = None,
+        max_seq_len: int | None = None,
+        slot_mappings: torch.Tensor | None = None,
+        fast_build: bool = False,
     ) -> dict[str, Any] | None:
+        if attn_groups is None:
+            attn_groups = self.attn_groups
+        if block_tables is None:
+            block_tables = [
+                x[:num_reqs_padded] for x in self.block_tables.input_block_tables
+            ]
+        if seq_lens is None:
+            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        if max_seq_len is None:
+            max_seq_len = self.draft_max_seq_len
+        if slot_mappings is None:
+            slot_mappings = self.block_tables.slot_mappings[:, :num_tokens_padded]
         query_start_loc_cpu = torch.clamp(
             self.arange[: num_reqs_padded + 1], max=num_reqs
         )
-        block_tables = [
-            x[:num_reqs_padded] for x in self.block_tables.input_block_tables
-        ]
-        slot_mappings = self.block_tables.slot_mappings[:, :num_tokens_padded]
         attn_metadata = build_attn_metadata(
-            attn_groups=self.attn_groups,
+            attn_groups=attn_groups,
             num_reqs=num_reqs_padded,
             num_tokens=num_tokens_padded,
             query_start_loc_gpu=self.input_buffers.query_start_loc[
@@ -195,11 +246,12 @@ class DraftModelSpeculator(BaseSpeculator):
             ],
             query_start_loc_cpu=query_start_loc_cpu,
             max_query_len=1,
-            seq_lens=self.input_buffers.seq_lens[:num_reqs_padded],
-            max_seq_len=self.draft_max_seq_len,
+            seq_lens=seq_lens,
+            max_seq_len=max_seq_len,
             block_tables=block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=self.kv_cache_config,
+            fast_build=fast_build,
         )
         return attn_metadata
 
